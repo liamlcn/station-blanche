@@ -74,7 +74,7 @@ On a freshly installed Debian 13 host:
 apt-get update && apt-get install -y git
 
 # 2. Clone this repository
-git clone <REPO_URL> /opt/station-blanche
+git clone https://github.com/liamlcn/station-blanche.git /opt/station-blanche
 cd /opt/station-blanche
 
 # 3. Run the installer (root)
