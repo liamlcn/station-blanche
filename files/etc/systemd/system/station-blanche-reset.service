@@ -1,0 +1,13 @@
+[Unit]
+Description=Station Blanche — initialisation de l'état au boot
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'install -d -m 755 /run/station-blanche && \
+    printf "state=idle\nts=%%s\n" "$(date +%%s)" > /run/station-blanche/status && \
+    chmod 644 /run/station-blanche/status'
+
+[Install]
+WantedBy=multi-user.target

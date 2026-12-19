@@ -1,0 +1,20 @@
+[Unit]
+Description=Station Blanche — analyse de /dev/%i
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/station-blanche-scan /dev/%i
+TimeoutStartSec=0
+# Le périphérique disparaît à la fin : laisser systemd terminer proprement
+# EN: The device disappears at the end: let systemd finish cleanly
+KillMode=mixed
+
+# NB : pas de PrivateNetwork=yes ni de ProtectSystem= ici. Ces options créent
+# un mount namespace privé : clamd, qui tourne hors de ce service, ne verrait
+# pas le montage de la clé et analyserait un dossier vide. La défense en
+# profondeur repose sur nftables, AppArmor (clamd) et l'isolement VLAN.
+# EN: No PrivateNetwork=yes nor ProtectSystem= here. They create a private
+#     mount namespace: clamd, running outside this service, would not see the
+#     stick's mount and would scan an empty directory. Defense in depth relies
+#     on nftables, AppArmor (clamd) and VLAN isolation.

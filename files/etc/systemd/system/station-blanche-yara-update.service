@@ -1,0 +1,9 @@
+[Unit]
+Description=Station Blanche — mise à jour et compilation des règles YARA
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/station-blanche-yara-update
+Nice=10

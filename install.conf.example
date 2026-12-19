@@ -1,0 +1,13 @@
+# Réglages locaux de la Station Blanche : copier en install.conf (non versionné)
+# EN: Local Station Blanche settings: copy to install.conf (not versioned)
+
+# Compte de la session kiosque / Kiosk session account
+#KIOSK_USER="kiosk"
+
+# Couleur de fond (hexadécimal) / Background colour (hex)
+#KIOSK_BG_COLOR="#0d4b62"
+
+# Logo de l'organisation affiché sur l'écran d'attente (PNG, JPG…)
+# EN: Organisation logo shown on the idle screen (PNG, JPG…)
+#KIOSK_LOGO_URL="https://www.example.org/logo.png"
+#KIOSK_LOGO_WIDTH=800

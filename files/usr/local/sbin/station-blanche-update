@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# station-blanche-update : met la station à jour depuis son dépôt Git
+# (git pull puis install.sh, qui est idempotent).
+# EN: Updates the station from its Git repository (git pull, then the
+#     idempotent install.sh).
+#
+# Usage : station-blanche-update [dossier du dépôt, défaut /opt/station-blanche]
+set -euo pipefail
+REPO="${1:-/opt/station-blanche}"
+[[ $EUID -eq 0 ]] || { echo "À lancer en root / run as root" >&2; exit 1; }
+[[ -d "$REPO/.git" ]] || { echo "$REPO n'est pas un dépôt Git cloné" >&2; exit 1; }
+
+before=$(git -C "$REPO" rev-parse --short HEAD)
+git -C "$REPO" pull --ff-only
+after=$(git -C "$REPO" rev-parse --short HEAD)
+echo "Dépôt : $before -> $after"
+git -C "$REPO" log --oneline "$before..$after" 2>/dev/null || true
+
+ASSUME_YES=1 bash "$REPO/install.sh"

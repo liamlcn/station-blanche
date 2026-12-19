@@ -1,0 +1,9 @@
+# Station Blanche : autoriser clamd à lire le contenu des clés USB
+# montées par notre script de scan. Sans ces règles, AppArmor refuse
+# tout accès à /mnt/** et clamd retourne « Access denied » ou
+# « Not a regular file » sur chaque fichier (audit DENIED dans dmesg).
+#
+# r  = lecture
+# k  = file locking (utilisé par clamav pour certains formats)
+/mnt/station-blanche/ r,
+/mnt/station-blanche/** rk,

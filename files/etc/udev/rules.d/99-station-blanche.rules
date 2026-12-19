@@ -1,0 +1,14 @@
+# Tout support de stockage USB déclenche une analyse du disque entier
+# (toutes ses partitions, cf. station-blanche-scan).
+# On matche le DISQUE et non chaque partition : une clé à plusieurs
+# partitions donne une seule analyse et un seul verdict.
+# SUBSYSTEMS=="usb" (remonte la chaîne des parents) plutôt que
+# ENV{ID_BUS}=="usb" : les disques durs derrière un pont USB-SATA en UAS ne
+# positionnent pas toujours ID_BUS=usb.
+# EN: Any USB storage device triggers a scan of the whole disk (all of its
+#     partitions, see station-blanche-scan). We match the DISK, not each
+#     partition: a multi-partition stick gives one scan and one verdict.
+#     SUBSYSTEMS=="usb" walks the parent chain and also matches USB-SATA
+#     bridges in UAS mode, which do not always set ID_BUS=usb.
+ACTION=="add", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", SUBSYSTEMS=="usb", \
+    TAG+="systemd", ENV{SYSTEMD_WANTS}+="station-blanche-scan@%k.service"

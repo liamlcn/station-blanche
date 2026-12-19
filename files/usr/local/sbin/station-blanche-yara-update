@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# station-blanche-yara-update : met à jour les règles YARA et compile le jeu
+# unique utilisé par le scanner (/var/lib/station-blanche/yara-rules.yarc).
+# EN: Updates the YARA rules and compiles the single ruleset used by the
+#     scanner (/var/lib/station-blanche/yara-rules.yarc).
+#
+# Sources :
+#   /etc/station-blanche/yara-rules/*.yar  règles locales (baseline + ajouts)
+#   /opt/signature-base/yara/*.yar         règles de Florian Roth (git)
+#
+# Usage : station-blanche-yara-update [--offline]
+#   --offline : ne fait pas de git pull, recompile seulement
+#               EN: no git pull, recompile only
+set -uo pipefail
+
+REPO=/opt/signature-base
+REPO_URL=https://github.com/Neo23x0/signature-base.git
+LOCAL_RULES=/etc/station-blanche/yara-rules
+OUT=/var/lib/station-blanche/yara-rules.yarc
+# Variables externes utilisées par signature-base (prévues pour LOKI/THOR).
+# Les définir permet de garder ces règles ; vides, les conditions sur le nom
+# de fichier ne matchent simplement pas.
+# EN: External variables used by signature-base (meant for LOKI/THOR).
+#     Defining them keeps those rules; left empty, filename-based
+#     conditions simply never match.
+EXTERNALS=(-d filename= -d filepath= -d extension= -d filetype= -d owner=)
+
+log()  { echo "[yara-update] $*"; }
+
+install -d -m 755 "$(dirname "$OUT")"
+
+if [[ "${1:-}" != "--offline" ]]; then
+    if [[ -d "$REPO/.git" ]]; then
+        git -C "$REPO" pull --quiet --ff-only \
+            && log "signature-base mis à jour" \
+            || log "git pull en échec, on garde les règles actuelles"
+    else
+        rm -rf "$REPO"
+        git clone --depth 1 --quiet "$REPO_URL" "$REPO" \
+            && log "signature-base cloné dans $REPO" \
+            || log "clonage en échec, règles locales seulement"
+    fi
+fi
+
+# Filtre : on garde chaque fichier qui compile seul (modules absents, etc.).
+# Chaque fichier reçoit son propre espace de noms pour éviter les conflits
+# de noms de règles entre fichiers.
+# EN: Keep every file that compiles on its own (missing modules, etc.).
+#     Each file gets its own namespace to avoid rule-name clashes.
+args=(); kept=0; skipped=0; i=0
+for f in "$LOCAL_RULES"/*.yar "$REPO"/yara/*.yar; do
+    [[ -f "$f" ]] || continue
+    i=$((i + 1))
+    if yarac "${EXTERNALS[@]}" "$f" /dev/null >/dev/null 2>&1; then
+        args+=("ns$i:$f"); kept=$((kept + 1))
+    else
+        skipped=$((skipped + 1))
+    fi
+done
+
+if [[ $kept -eq 0 ]]; then
+    log "aucune règle compilable : $OUT inchangé"
+    exit 1
+fi
+
+tmp=$(mktemp "$OUT.XXXXXX")
+if yarac "${EXTERNALS[@]}" "${args[@]}" "$tmp" 2>/tmp/yarac.err; then
+    chmod 644 "$tmp"
+    mv "$tmp" "$OUT"
+    log "$kept fichier(s) de règles compilé(s), $skipped ignoré(s) -> $OUT"
+else
+    rm -f "$tmp"
+    log "compilation globale en échec, $OUT inchangé :"
+    head -5 /tmp/yarac.err
+    exit 1
+fi

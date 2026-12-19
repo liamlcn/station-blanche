@@ -1,0 +1,10 @@
+[Unit]
+Description=Station Blanche — mise à jour hebdomadaire des règles YARA
+
+[Timer]
+OnCalendar=Mon *-*-* 03:00:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

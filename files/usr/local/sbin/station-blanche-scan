@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# station-blanche-scan : analyse un support USB complet (toutes ses partitions),
+# publie le verdict dans /run/station-blanche/status, puis attend le retrait
+# physique du support avant de revenir à l'écran d'attente.
+# EN: Scans a whole USB disk (every partition carrying a filesystem), publishes
+#     the verdict to /run/station-blanche/status, then waits for the device to
+#     be unplugged before going back to the idle screen.
+#
+# Usage : station-blanche-scan /dev/sdX
+#
+# Verdicts (du plus grave au moins grave) / Verdicts (most to least severe) :
+#   infected : au moins une menace ClamAV ou YARA / at least one threat
+#   error    : montage ou analyse impossible      / mount or scan failed
+#   partial  : analyse incomplète (fichiers chiffrés, trop gros, illisibles,
+#              ou YARA indisponible) : la clé ne doit PAS être considérée saine
+#              EN: incomplete scan (encrypted, oversized or unreadable files,
+#              or YARA unavailable): the stick must NOT be considered clean
+#   clean    : tout a été analysé, aucune menace  / fully scanned, no threat
+set -uo pipefail
+
+DISK="${1:-}"
+[[ -b "$DISK" ]] || { echo "Pas un périphérique bloc : $DISK" >&2; exit 1; }
+
+STATUS_DIR=/run/station-blanche
+LOG_DIR=/var/log/station-blanche
+MOUNT_BASE=/mnt/station-blanche
+YARA_RULES=/var/lib/station-blanche/yara-rules.yarc
+MOUNT_OPTS="ro,noexec,nosuid,nodev,nodiratime"
+# Nombre maximal de lignes de détail affichées à l'écran
+# EN: Maximum number of detail lines shown on screen
+MAX_DETAILS=12
+
+install -d -m 755 "$STATUS_DIR" "$MOUNT_BASE"
+install -d -m 750 "$LOG_DIR"
+
+# Un seul support analysé à la fois : un second support attend son tour.
+# EN: One device at a time: a second stick waits for its turn.
+exec 9>"$STATUS_DIR/scan.lock"
+flock 9
+
+KEY=$(basename "$DISK")
+TS=$(date +%Y%m%d-%H%M%S)
+LOG_FILE="$LOG_DIR/scan-$TS-$KEY.log"
+CLAM_OUT="$LOG_FILE.clamav"
+YARA_OUT="$LOG_FILE.yara"
+THREATS="$LOG_FILE.threats"
+UNSCANNED="$LOG_FILE.unscanned"
+: > "$THREATS"; : > "$UNSCANNED"
+MOUNTED=()
+
+log() { printf '%s %s\n' "$(date +%T)" "$*" >> "$LOG_FILE"; }
+
+write_status() {
+    local state="$1"; shift
+    {
+        echo "state=$state"
+        echo "device=$DISK"
+        echo "ts=$(date +%s)"
+        for kv in "$@"; do printf '%s\n' "$kv"; done
+    } > "$STATUS_DIR/status.tmp"
+    chmod 644 "$STATUS_DIR/status.tmp"
+    mv "$STATUS_DIR/status.tmp" "$STATUS_DIR/status"
+}
+
+cleanup() {
+    local mp
+    sync
+    for mp in "${MOUNTED[@]}"; do
+        umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
+        rmdir "$mp" 2>/dev/null || true
+    done
+    write_status idle
+}
+trap cleanup EXIT INT TERM
+
+wait_removal() {
+    while [[ -b "$DISK" ]]; do sleep 2; done
+}
+
+# Lecteur de cartes sans carte insérée : rien à faire.
+# EN: Card reader without a card: nothing to do.
+if [[ "$(blockdev --getsize64 "$DISK" 2>/dev/null || echo 0)" -eq 0 ]]; then
+    exit 0
+fi
+
+write_status mounting
+# Laisse le noyau et udev créer les nœuds des partitions.
+# EN: Let the kernel and udev create the partition nodes.
+udevadm settle --timeout=15 2>/dev/null || sleep 3
+
+# Partitions (ou disque entier) portant un système de fichiers.
+# EN: Partitions (or whole disk) carrying a filesystem.
+mapfile -t PARTS < <(lsblk -nrpo NAME,FSTYPE "$DISK" | awk '$2 != "" {print $1}')
+log "Disque=$DISK  Taille=$(lsblk -dnro SIZE "$DISK")  Partitions analysables=${#PARTS[@]}"
+
+if [[ ${#PARTS[@]} -eq 0 ]]; then
+    log "Aucun système de fichiers lisible"
+    write_status error \
+        "message=Aucun système de fichiers lisible (support vierge, chiffré ou non formaté)" \
+        "log=$LOG_FILE"
+    wait_removal
+    exit 0
+fi
+
+SIZE=$(numfmt --to=iec --suffix=B "$(blockdev --getsize64 "$DISK" 2>/dev/null || echo 0)" 2>/dev/null || echo "?")
+FS_LIST=""
+ERRORS=()
+n=0
+for PART in "${PARTS[@]}"; do
+    n=$((n + 1))
+    FSTYPE=$(lsblk -nro FSTYPE "$PART" | head -1)
+    LABEL=$(lsblk -nro LABEL "$PART" | head -1)
+    FS_LIST="${FS_LIST:+$FS_LIST, }$FSTYPE"
+    MP="$MOUNT_BASE/$(basename "$PART")"
+    mkdir -p "$MP"
+    log "--- Partition $n/${#PARTS[@]} : $PART FS=$FSTYPE Label=$LABEL"
+
+    # NTFS : driver noyau ntfs3 (rapide), repli sur ntfs-3g (FUSE).
+    # EN: NTFS: in-kernel ntfs3 driver (fast), fallback to ntfs-3g (FUSE).
+    if [[ "$FSTYPE" == ntfs ]]; then
+        mount -t ntfs3 -o "$MOUNT_OPTS" "$PART" "$MP" >>"$LOG_FILE" 2>&1 \
+            || { log "ntfs3 en échec, repli ntfs-3g"; mount -o "$MOUNT_OPTS" "$PART" "$MP" >>"$LOG_FILE" 2>&1; }
+    else
+        mount -o "$MOUNT_OPTS" "$PART" "$MP" >>"$LOG_FILE" 2>&1
+    fi
+    if ! mountpoint -q "$MP"; then
+        log "Montage impossible"
+        ERRORS+=("Partition $n ($FSTYPE) : montage impossible")
+        rmdir "$MP" 2>/dev/null
+        continue
+    fi
+    MOUNTED+=("$MP")
+
+    write_status scanning "size=$SIZE" "fs=$FSTYPE" "label=$LABEL" \
+        "part=$n/${#PARTS[@]}" "log=$LOG_FILE"
+
+    # ----- ClamAV (daemon clamd, AppArmor autorise /mnt/station-blanche/**) -----
+    # --infected : seulement les lignes FOUND / ERROR et le résumé.
+    # --fdpass : clamdscan (root) ouvre les fichiers et passe les descripteurs
+    # à clamd (utilisateur clamav), qui lit ainsi aussi les fichiers réservés
+    # à root (lost+found d'une clé ext4, fichiers NTFS sans droits…).
+    # EN: --infected: only FOUND / ERROR lines and the summary.
+    #     --fdpass: clamdscan (root) opens the files and hands the descriptors
+    #     to clamd (user clamav), so root-only files are scanned too.
+    clamdscan --fdpass --infected --stdout "$MP" > "$CLAM_OUT.$n" 2>>"$LOG_FILE"
+    CLAM_RC=$?
+    cat "$CLAM_OUT.$n" >> "$CLAM_OUT"
+    if ! grep -q "SCAN SUMMARY" "$CLAM_OUT.$n"; then
+        log "clamdscan sans résumé (rc=$CLAM_RC) : analyse avortée"
+        ERRORS+=("Partition $n : analyse ClamAV avortée (daemon indisponible ?)")
+    fi
+    # Les alertes « limites dépassées » et « chiffré » ne sont pas des menaces :
+    # ce sont des fichiers que ClamAV n'a pas pu analyser.
+    # EN: "limits exceeded" and "encrypted" alerts are not threats: they are
+    #     files ClamAV could not inspect.
+    grep 'FOUND$' "$CLAM_OUT.$n" | grep -E 'Heuristics\.(Limits\.Exceeded|Encrypted)\.' \
+        | sed -E 's/^(.*): (Heuristics\.[^ ]+) FOUND$/\1 : \2/' >> "$UNSCANNED"
+    grep 'FOUND$' "$CLAM_OUT.$n" | grep -vE 'Heuristics\.(Limits\.Exceeded|Encrypted)\.' \
+        | sed -E 's/^(.*): ([^ ]+) FOUND$/[ClamAV] \2 : \1/' >> "$THREATS"
+    grep 'ERROR$' "$CLAM_OUT.$n" | sed -E 's/ ERROR$//' >> "$UNSCANNED"
+    rm -f "$CLAM_OUT.$n"
+
+    # ----- YARA (jeu de règles compilé par station-blanche-yara-update) -----
+    # -C : règles précompilées, -r : récursif, -N : ne suit pas les liens
+    # symboliques (évite de sortir de la clé), -w : sans avertissements.
+    # EN: -C precompiled rules, -r recursive, -N do not follow symlinks
+    #     (never leave the stick), -w no warnings.
+    if [[ -s "$YARA_RULES" ]]; then
+        yara -C -r -N -w "$YARA_RULES" "$MP" > "$YARA_OUT.$n" 2>>"$LOG_FILE"
+        YARA_RC=$?
+        if [[ $YARA_RC -ne 0 ]]; then
+            log "yara rc=$YARA_RC"
+            echo "YARA : analyse incomplète (code $YARA_RC, voir le log)" >> "$UNSCANNED"
+        fi
+        sed -E 's/^([^ ]+) (.*)$/[YARA] \1 : \2/' "$YARA_OUT.$n" >> "$THREATS"
+        cat "$YARA_OUT.$n" >> "$YARA_OUT"
+        rm -f "$YARA_OUT.$n"
+    else
+        log "Règles YARA absentes ($YARA_RULES)"
+        echo "YARA : jeu de règles absent, lancer station-blanche-yara-update" >> "$UNSCANNED"
+    fi
+done
+
+# Les chemins affichés sont relatifs à la clé (sans /mnt/station-blanche/sdXN).
+# EN: Paths shown relative to the stick (without /mnt/station-blanche/sdXN).
+strip() { sed -E "s#$MOUNT_BASE/[^/ ]+/?#/#g"; }
+NB_THREATS=$(grep -c . "$THREATS")
+NB_UNSCANNED=$(grep -c . "$UNSCANNED")
+log "Bilan : menaces=$NB_THREATS non_analyses=$NB_UNSCANNED erreurs=${#ERRORS[@]}"
+
+COMMON=("size=$SIZE" "fs=$FS_LIST" "log=$LOG_FILE")
+if [[ $NB_THREATS -gt 0 ]]; then
+    DETAILS=$(strip < "$THREATS" | head -n "$MAX_DETAILS" | base64 -w0)
+    write_status infected "${COMMON[@]}" "infected=$NB_THREATS" \
+        "clamav=$(grep -c '^\[ClamAV\]' "$THREATS")" "yara=$(grep -c '^\[YARA\]' "$THREATS")" \
+        "details_b64=$DETAILS"
+elif [[ ${#ERRORS[@]} -gt 0 ]]; then
+    write_status error "${COMMON[@]}" "message=${ERRORS[0]}"
+elif [[ $NB_UNSCANNED -gt 0 ]]; then
+    DETAILS=$(strip < "$UNSCANNED" | head -n "$MAX_DETAILS" | base64 -w0)
+    write_status partial "${COMMON[@]}" "unscanned=$NB_UNSCANNED" "details_b64=$DETAILS"
+else
+    write_status clean "${COMMON[@]}"
+fi
+
+wait_removal

@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+# station-blanche-kiosk : UI plein écran qui reflète l'état du scanner.
+set -u
+
+STATUS_DIR=/run/station-blanche
+STATUS_FILE="$STATUS_DIR/status"
+
+# Si le tmpfs n'existe pas encore (rare), on attend
+for _ in $(seq 1 30); do
+    [[ -d "$STATUS_DIR" ]] && break
+    sleep 1
+done
+
+CURRENT_PID=""
+LAST_HASH=""
+
+read_status() {
+    [[ -r "$STATUS_FILE" ]] && cat "$STATUS_FILE" || echo "state=idle"
+}
+
+field() {
+    # field <key> <data>
+    grep -E "^$1=" <<<"$2" | head -1 | cut -d= -f2-
+}
+
+escape_pango() {
+    sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+dbinfo() {
+    local sigs date_str
+    sigs=$(sigtool --info /var/lib/clamav/main.cvd 2>/dev/null \
+           | awk -F': ' '/Signatures/{print $2; exit}')
+    date_str=$(sigtool --info /var/lib/clamav/daily.cld 2>/dev/null \
+               || sigtool --info /var/lib/clamav/daily.cvd 2>/dev/null)
+    date_str=$(echo "$date_str" | awk -F': ' '/Build time/{print $2; exit}')
+    echo "Signatures : ${sigs:-?}    Base : ${date_str:-?}"
+}
+
+station_ip() {
+    ip -4 -o addr show scope global 2>/dev/null \
+        | awk '{print $4}' | cut -d/ -f1 | head -1
+}
+
+LOGO_PATH=/usr/local/share/station-blanche/logo.png
+idle_image() {
+    [[ -f "$LOGO_PATH" ]] && echo "$LOGO_PATH" || echo "media-removable"
+}
+
+yad_common=(--fullscreen --no-buttons --undecorated --skip-taskbar
+            --sticky --on-top --no-escape --text-align=center
+            --title="Station Blanche")
+
+show_idle() {
+    local host ip
+    host=$(hostname)
+    ip=$(station_ip)
+    exec yad "${yad_common[@]}" \
+        --image="$(idle_image)" \
+        --image-on-top \
+        --text="
+
+<span size='48000' weight='bold'>STATION BLANCHE</span>
+
+<span size='28000'>Insérez une clé USB pour lancer l'analyse</span>
+
+
+<span size='18000'>Station : <b>${host}</b>     IP : <b>${ip:-N/A}</b></span>
+
+<span size='13000' foreground='#cfe8f0'>$(dbinfo)</span>"
+}
+
+show_mounting() {
+    exec yad "${yad_common[@]}" \
+        --image=drive-removable-media \
+        --image-on-top \
+        --text="<span size='40000' weight='bold'>Clé détectée</span>
+
+<span size='22000'>Montage en lecture seule…</span>"
+}
+
+show_scanning() {
+    # Écran statique (sans barre de progression). On a essayé
+    # --progress --pulsate avec FIFO + feeder, mais le combo
+    # `exec yad < FIFO` ne se comportait pas comme un vrai replace :
+    # bash gardait la subshell vivante avec yad comme enfant, ce qui
+    # rendait kill_current inefficace et bloquait les transitions
+    # scanning→clean / scanning→infected. La version statique est
+    # alignée sur les autres show_*, exec yad sans redirection.
+    local data="$1"
+    local size fs label part
+    size=$(field size "$data")
+    fs=$(field fs "$data")
+    label=$(field label "$data" | escape_pango)
+    part=$(field part "$data")
+    exec yad "${yad_common[@]}" \
+        --image=system-search \
+        --image-on-top \
+        --text="<span size='40000' weight='bold'>ANALYSE EN COURS…</span>
+
+<span size='22000'>${size:-?} · ${fs:-?}${part:+ · partition $part}</span>
+<span size='18000'>${label:+Étiquette : $label}</span>
+
+<span size='20000' foreground='#ffcc00'>Ne retirez pas la clé.</span>"
+}
+
+show_clean() {
+    local data="$1"
+    local size fs
+    size=$(field size "$data")
+    fs=$(field fs "$data")
+    exec yad "${yad_common[@]}" \
+        --image=security-high \
+        --image-on-top \
+        --text="<span size='48000' weight='bold' foreground='#00cc44'>✓ AUCUNE MENACE DÉTECTÉE</span>
+
+<span size='24000'>${size:-?} · ${fs:-?}</span>
+
+<span size='28000'>Vous pouvez retirer la clé.</span>"
+}
+
+show_infected() {
+    local data="$1"
+    local n details_b64 details
+    n=$(field infected "$data")
+    details_b64=$(field details_b64 "$data")
+    details=$(printf '%s' "$details_b64" | base64 -d 2>/dev/null | escape_pango)
+    exec yad "${yad_common[@]}" \
+        --image=dialog-error \
+        --image-on-top \
+        --text="<span size='48000' weight='bold' foreground='#ff3333'>⚠ MENACE DÉTECTÉE</span>
+
+<span size='26000'>${n:-?} élément(s) infecté(s)</span>
+
+<tt><span size='12000'>$details</span></tt>
+
+<span size='22000' weight='bold'>NE BRANCHEZ PAS CETTE CLÉ AU RÉSEAU.</span>
+<span size='20000'>Retirez-la et signalez l'incident.</span>"
+}
+
+show_partial() {
+    # Analyse incomplète : fichiers chiffrés, trop volumineux ou illisibles,
+    # ou YARA indisponible. La clé ne doit pas être considérée comme saine.
+    # EN: Incomplete scan: encrypted, oversized or unreadable files, or YARA
+    #     unavailable. The stick must not be considered clean.
+    local data="$1"
+    local n details_b64 details
+    n=$(field unscanned "$data")
+    details_b64=$(field details_b64 "$data")
+    details=$(printf '%s' "$details_b64" | base64 -d 2>/dev/null | escape_pango)
+    exec yad "${yad_common[@]}" \
+        --image=dialog-warning \
+        --image-on-top \
+        --text="<span size='44000' weight='bold' foreground='#ff9933'>⚠ ANALYSE INCOMPLÈTE</span>
+
+<span size='24000'>${n:-?} élément(s) n'ont pas pu être analysés
+(chiffrés, trop volumineux ou illisibles)</span>
+
+<tt><span size='12000'>$details</span></tt>
+
+<span size='22000' weight='bold'>Cette clé ne peut pas être déclarée saine.</span>
+<span size='20000'>Retirez-la et contactez le support informatique.</span>"
+}
+
+show_error() {
+    local data="$1"
+    local msg
+    msg=$(field message "$data" | escape_pango)
+    exec yad "${yad_common[@]}" \
+        --image=dialog-warning \
+        --image-on-top \
+        --text="<span size='40000' weight='bold' foreground='#ff9933'>ERREUR</span>
+
+<span size='22000'>${msg:-Erreur inconnue}</span>
+
+<span size='20000'>Retirez la clé et réessayez.</span>"
+}
+
+kill_current() {
+    # Termine le yad courant. SIGTERM d'abord (sortie propre GTK),
+    # puis SIGKILL après 1,5 s si yad n'a pas obtempéré.
+    if [[ -n "$CURRENT_PID" ]] && kill -0 "$CURRENT_PID" 2>/dev/null; then
+        kill -TERM "$CURRENT_PID" 2>/dev/null || true
+
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+            kill -0 "$CURRENT_PID" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill -KILL "$CURRENT_PID" 2>/dev/null || true
+        wait "$CURRENT_PID" 2>/dev/null || true
+    fi
+
+    # Filet de sécurité : tue tout yad orphelin de cet utilisateur.
+    pkill -KILL -u "$(id -u)" -x yad 2>/dev/null || true
+
+    CURRENT_PID=""
+}
+
+display() {
+    local data="$1"
+    local state
+    state=$(field state "$data")
+    kill_current
+    case "$state" in
+        mounting) show_mounting             & ;;
+        scanning) show_scanning "$data"     & ;;
+        clean)    show_clean    "$data"     & ;;
+        infected) show_infected "$data"     & ;;
+        partial)  show_partial  "$data"     & ;;
+        error)    show_error    "$data"     & ;;
+        idle|*)   show_idle                 & ;;
+    esac
+    CURRENT_PID=$!
+}
+
+# Affichage initial
+DATA=$(read_status)
+LAST_HASH=$(printf '%s' "$DATA" | md5sum | cut -d' ' -f1)
+display "$DATA"
+
+# Boucle de polling : on relit le fichier toutes les 200 ms.
+# On a essayé inotifywait, mais des events étaient parfois perdus de
+# façon non-reproductible (à creuser un jour). Le polling tmpfs est
+# bête mais infaillible : ~5 lectures/s, charge CPU négligeable.
+while true; do
+    DATA=$(read_status)
+    HASH=$(printf '%s' "$DATA" | md5sum | cut -d' ' -f1)
+    if [[ "$HASH" != "$LAST_HASH" ]]; then
+        LAST_HASH="$HASH"
+        display "$DATA"
+    fi
+    sleep 0.2
+done
